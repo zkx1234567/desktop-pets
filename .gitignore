@@ -1,0 +1,10 @@
+*.exe
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+preview.png
+settings.ini
+settings.json
+settings.txt
