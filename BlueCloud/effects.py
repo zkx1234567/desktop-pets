@@ -71,6 +71,10 @@ def glyph(kind, size, color, level):
             draw.rectangle(((.42 - grow) * s, (.14 - grow) * s, (.5 + grow) * s, .74 * s), fill=fill)
             draw.polygon([((.46 - grow) * s, (.12 - grow) * s), ((.86 + grow) * s, (.26 - grow) * s),
                           ((.86 + grow) * s, (.44 + grow) * s), ((.46 - grow) * s, (.3 + grow) * s)], fill=fill)
+    elif kind == "check":
+        draw.ellipse((.04 * s, .04 * s, .96 * s, .96 * s), fill=color)
+        draw.line([(.26 * s, .52 * s), (.43 * s, .7 * s), (.75 * s, .32 * s)], fill=(255, 255, 255),
+                  width=max(2, round(.13 * s)), joint="curve")
     elif kind == "dot":
         draw.ellipse((.1 * s, .1 * s, .9 * s, .9 * s), fill=color)
     else:  # confetti strip

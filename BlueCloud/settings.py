@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 DEFAULTS = {"size": 1, "paused": False, "follow": False, "chat": True, "topmost": True,
-            "hourly": True, "social": True, "remind": 0, "affinity": 0, "bond": 0, "focus_done": 0, "x": None}
+            "hourly": True, "social": True, "agent": True, "chip": True, "senses": True, "fullhide": True, "remind": 0, "affinity": 0, "bond": 0, "focus_done": 0, "x": None}
 
 
 def path():

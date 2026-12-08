@@ -10,6 +10,7 @@ import time
 from PIL import Image
 
 import settings
+from agent_watch import CodexWatcher
 from pet import Pet, SIZE_NAMES
 from sprites import ATLAS_SIZE, Sprites
 
@@ -126,6 +127,7 @@ def px(value):
 (TOGGLE, QUIT, GREET, SLEEP, STRETCH, CELEBRATE, LOOK, WAKE, THINK, HOME, PANEL,
  FOLLOW, CHAT, TOPMOST, HOURLY) = range(101, 116)
 SEEK, SOCIAL = 116, 117
+AGENT, CHIP, SENSES, FULLHIDE = 170, 171, 172, 173
 PLAY0 = 150
 GAMES = [(0, "随便玩玩"), (2, "聊聊天"), (3, "击掌"), (4, "一起跳舞"), (20, "猜拳"), (21, "你追我跑"),
          (24, "贴贴"), (25, "一起午睡"), (30, "赛跑"), (32, "捉迷藏"), (35, "送礼物"), (37, "一起唱歌"),
@@ -133,7 +135,8 @@ GAMES = [(0, "随便玩玩"), (2, "聊聊天"), (3, "击掌"), (4, "一起跳舞
 SIZE0, REMIND0, FOCUS25, FOCUS50, FOCUS_STOP = 120, 130, 140, 141, 142
 REMIND_CHOICES = (0, 30, 45, 60)
 ACTIONS = {SLEEP: "sleep", STRETCH: "stretch", CELEBRATE: "celebrate", LOOK: "look", THINK: "think"}
-SWITCHES = {TOGGLE: "paused", FOLLOW: "follow", CHAT: "chat", TOPMOST: "topmost", HOURLY: "hourly", SOCIAL: "social"}
+SWITCHES = {TOGGLE: "paused", FOLLOW: "follow", CHAT: "chat", TOPMOST: "topmost", HOURLY: "hourly", SOCIAL: "social",
+            AGENT: "agent", CHIP: "chip", SENSES: "senses", FULLHIDE: "fullhide"}
 
 
 def run(command):
@@ -184,7 +187,13 @@ def show_menu(owner):
     point = w.POINT()
     u.GetCursorPos(c.byref(point))
     checked = lambda on: 8 if on else 0
-    menu, acts, sizes, remind, focus, games = (u.CreatePopupMenu() for _ in range(6))
+    menu, acts, sizes, remind, focus, games, agent = (u.CreatePopupMenu() for _ in range(7))
+    u.AppendMenuW(agent, 1, 0, pet.agent_menu_state())
+    u.AppendMenuW(agent, 0x800, 0, None)
+    u.AppendMenuW(agent, checked(config["agent"]), AGENT, "感应 Codex 工作状态")
+    u.AppendMenuW(agent, checked(config["chip"]), CHIP, "显示状态标签")
+    u.AppendMenuW(agent, checked(config["senses"]), SENSES, "感应电脑操作（打字、离开、回来）")
+    u.AppendMenuW(agent, checked(config["fullhide"]), FULLHIDE, "全屏时自动隐藏")
     for index, (_, label) in enumerate(GAMES):
         u.AppendMenuW(games, 0, PLAY0 + index, label)
     for command, label in [(SLEEP, "睡觉"), (WAKE, "唤醒"), (STRETCH, "伸懒腰"), (CELEBRATE, "开心庆祝"),
@@ -205,6 +214,7 @@ def show_menu(owner):
     u.AppendMenuW(menu, 0x10, acts, "动作")
     u.AppendMenuW(menu, 0x10, focus, "专注计时")
     u.AppendMenuW(menu, 0x10, remind, "提醒")
+    u.AppendMenuW(menu, 0x10, agent, "Agent 感应")
     u.AppendMenuW(menu, 0x800, 0, None)
     u.AppendMenuW(menu, checked(config["paused"]), TOGGLE, "暂停巡游")
     u.AppendMenuW(menu, checked(config["follow"]), FOLLOW, "跟随鼠标")
@@ -351,7 +361,7 @@ if not hwnd:
 # ---------------------------------------------------------------- control panel
 enable_visual_styles()
 PANEL_STYLE = 0x00CA0000
-frame = w.RECT(0, 0, px(324), px(412))
+frame = w.RECT(0, 0, px(324), px(464))
 u.AdjustWindowRectEx(c.byref(frame), PANEL_STYLE, False, 0)
 panel = u.CreateWindowExW(0, panel_class.name, "Codex 桌宠控制", PANEL_STYLE, px(80), px(80),
                           frame.right - frame.left, frame.bottom - frame.top, None, None, instance, None)
@@ -381,12 +391,14 @@ for row, pair in enumerate([((GREET, "挥手打招呼"), (THINK, "思考一下")
         control("BUTTON", label, 0, 16 + column * 150, 68 + row * 36, 142, 30, identifier)
 checks = {}
 for index, (identifier, label) in enumerate([(TOGGLE, "暂停巡游"), (FOLLOW, "跟随鼠标"), (CHAT, "气泡对话"),
-                                             (HOURLY, "整点报时"), (TOPMOST, "窗口置顶"), (SOCIAL, "和 Clawd 互动")]):
+                                             (HOURLY, "整点报时"), (TOPMOST, "窗口置顶"), (SOCIAL, "和 Clawd 互动"),
+                                             (AGENT, "感应 Codex 工作"), (CHIP, "显示状态标签"),
+                                             (SENSES, "感应电脑操作"), (FULLHIDE, "全屏时隐藏")]):
     checks[identifier] = control("BUTTON", label, 3, 20 + index % 2 * 150, 218 + index // 2 * 26, 138, 22, identifier)
-focus_button = control("BUTTON", "开始专注 25 分钟", 0, 16, 304, 142, 30, FOCUS25)
-control("BUTTON", "结束专注", 0, 166, 304, 142, 30, FOCUS_STOP)
-control("BUTTON", "退出 Codex", 0, 16, 342, 292, 30, QUIT)
-control("STATIC", "单击互动 · 来回抚摸 · 按住拖动可抛出 · 右键更多", 0, 16, 384, 300, 20)
+focus_button = control("BUTTON", "开始专注 25 分钟", 0, 16, 356, 142, 30, FOCUS25)
+control("BUTTON", "结束专注", 0, 166, 356, 142, 30, FOCUS_STOP)
+control("BUTTON", "退出 Codex", 0, 16, 394, 292, 30, QUIT)
+control("STATIC", "单击互动 · 来回抚摸 · 按住拖动可抛出 · 右键更多", 0, 16, 436, 300, 20)
 
 
 def sync_panel():
@@ -444,6 +456,47 @@ def user_idle():
     return ((k.GetTickCount() - info.dwTime) & 0xffffffff) / 1000
 
 
+class Senses:
+    """Computer activity from GetLastInputInfo + cursor: typing, idle time, fullscreen apps."""
+
+    def __init__(self):
+        self.last_input = None
+        self.last_cursor = None
+        self.keys = []
+        self.typing_since = None
+        self.next_full = 0.0
+        self.fullscreen = False
+        self.state = {"idle": 0.0, "typing": False, "typing_for": 0.0, "fullscreen": False}
+
+    def update(self, now):
+        info = LastInput(c.sizeof(LastInput), 0)
+        idle = 0.0
+        if u.GetLastInputInfo(c.byref(info)):
+            idle = ((k.GetTickCount() - info.dwTime) & 0xffffffff) / 1000
+            here = cursor()
+            if self.last_input is not None and info.dwTime != self.last_input and here == self.last_cursor:
+                self.keys.append(now)                 # input without mouse motion: most likely a key
+            self.last_input, self.last_cursor = info.dwTime, here
+        self.keys = [t for t in self.keys if now - t < 2.0]
+        typing = len(self.keys) >= 5 or (self.typing_since is not None and self.keys and now - self.keys[-1] < 1.2)
+        if typing and self.typing_since is None:
+            self.typing_since = now
+        elif not typing:
+            self.typing_since = None
+        if now >= self.next_full:
+            self.next_full = now + 1.0
+            state = c.c_int(0)
+            try:
+                if shell.SHQueryUserNotificationState(c.byref(state)) == 0:
+                    self.fullscreen = state.value in (2, 3, 4)
+            except (OSError, AttributeError):
+                self.fullscreen = False
+        self.state = {"idle": idle, "typing": typing,
+                      "typing_for": now - self.typing_since if self.typing_since is not None else 0.0,
+                      "fullscreen": self.fullscreen}
+        return self.state
+
+
 def find_peer():
     """ClawdPet is a WPF window titled "Clawd"; check the class so we never talk to a stranger."""
     handle = u.FindWindowW(None, "Clawd")
@@ -484,15 +537,42 @@ def persist(force=False):
 
 
 pet = Pet(atlas, DPI, config, work_area(), time.perf_counter(), fast=smoke)
+senses = Senses()
+watcher = None if smoke else CodexWatcher()
+watch_next = 0.0
 saved_at = 0.0
 peer, peer_checked, peer_told = None, -10.0, 0.0
 first = True
 shown = {"status": "", "summary": "", "tip": "", "pos": None}
 
 
+def sense(now):
+    """Agent + computer sensing: watcher every 0.4 s, input every tick."""
+    global watch_next
+    if smoke:
+        return
+    pet.senses = senses.update(now) if config["senses"] else None
+    if now >= watch_next:
+        watch_next = now + .4
+        if config["agent"]:
+            try:
+                events = watcher.poll()
+                info = {"online": watcher.online, "phase": watcher.phase, "cat": watcher.cat, "tool": watcher.tool,
+                        "active": watcher.active, "steps": watcher.steps, "turn_secs": watcher.turn_secs}
+            except Exception:                        # never let a bad rollout line take the pet down
+                events, info = [], None
+            pet.agent_feed(events, info, now)
+        else:
+            if watcher.online:
+                watcher.online = False
+                watcher.sessions.clear()
+            pet.agent_feed([], None, now)
+
+
 def tick():
     global first
     now = time.perf_counter()
+    sense(now)
     pet.update(now, work_area(), cursor(), None if smoke else user_idle(), datetime.now())
     if pet.canvas_size != surface:
         allocate(pet.canvas_size)

@@ -3,7 +3,8 @@
 ![Clawd 和 Codex](docs/hero.png)
 
 两只住在 Windows 任务栏上的桌宠：橙色像素小怪 **Clawd**（Claude 吉祥物风格）和蓝色云朵终端 **Codex**。
-它们各自是独立的小程序，**完全离线运行**，不联网、不读取任何 AI 服务的数据；同时打开时，两只会在桌面上互相串门、聊天、玩游戏。
+它们各自是独立的小程序，**完全离线运行**，不联网；同时打开时，两只会在桌面上互相串门、聊天、玩游戏。
+它们还能**感应你的 AI 在干什么**：Clawd 看着 Claude，Codex 看着 Codex，思考、改代码、跑命令、等你确认……各有各的动作（见下文「Agent 感应」）。
 
 > 同人作品，与 Anthropic、OpenAI 无关。Claude / Codex 名称与形象归各自所有者。
 
@@ -30,7 +31,7 @@
 - 整点报时，隔一阵会冒一句闲聊。
 - 设置保存在 `%APPDATA%\ClawdPet\settings.txt`。
 
-技术：C# + WPF，单个 `PetWindow.cs`，像素形象全部用代码绘制，没有图片素材。
+技术：C# + WPF（`PetWindow.cs` 主体，`AgentWatch.cs` / `PetAgent.cs` 是 Agent 感应），像素形象全部用代码绘制，没有图片素材。
 
 ## Codex
 
@@ -58,6 +59,23 @@
 
 消息格式见 [BlueCloud/README.md](BlueCloud/README.md#和-clawd-桌宠互动)。
 
+## Agent 感应
+
+| Clawd ← Claude | Codex ← Codex |
+|---|---|
+| ![Clawd 的 Agent 状态](docs/clawd-agent.png) | ![Codex 的 Agent 状态](docs/codex-agent.png) |
+
+- **感应谁**：Clawd 感应 Claude（Claude Code 命令行或 Claude 桌面版的 Code 页），Codex 感应 Codex（Codex 桌面版或 `codex exec`）。
+- **怎么感应**：只读取本机已有的会话记录（`%USERPROFILE%\.claude\projects`、`%USERPROFILE%\.codex\sessions`），并检查对应进程是否在运行。不联网、不改任何配置、不装 hooks。
+- **程序没打开就不响应**：检测不到 claude / codex 进程时感应自动关闭，桌宠照常玩；打开后自动恢复。
+- **聊天和干活分开**：没用工具的一轮是「聊天」，桌宠做个说话动作；用了工具的一轮是「干活」，按当前工具换道具——思考（小火花）、改代码（笔记本）、跑命令（滚动绿字的显示器）、读代码（纸和放大镜）、查网页（转动的地球）、派子代理（小分身）、做计划（写字板）、等你确认（跳动的问号）、其他工具（齿轮）。多个会话同时跑时头顶抛接小球。
+- **脚下状态标签**：「思考中 · 第 N 步」「工具名 · 用时」「等你确认」。
+- **一轮结束**：完成后庆祝并报出步数和用时；出错会摔晕；被中断会吓一跳；超过 10 分钟会提醒一句。
+- **两只联动**：一只的 AI 在干活时，另一只不会拉它去玩，偶尔给它加油；完成或出错时另一只也会说一句。
+- **电脑操作感应**：你连续打字时陪你一起敲键盘；离开 5 分钟睡着，回来时打招呼；有全屏程序（游戏、视频、演示）时自动淡出隐藏。打字检测只看「有输入且鼠标没动」，不记录按键内容。
+- 右键菜单「Agent 感应」里可以分别关掉：工作状态感应 / 状态标签 / 电脑操作感应 / 全屏隐藏。
+- 台词由 Antigravity 撰写。
+
 ## 从源码构建
 
 **Clawd**（不需要安装任何东西，用系统自带的 `csc.exe`）：
@@ -66,7 +84,7 @@
 powershell -ExecutionPolicy Bypass -File ClawdPet\build.ps1
 ```
 
-生成 `ClawdPet\ClawdPet.exe`。运行 `ClawdPet.exe --shots <目录>` 可以把所有动作渲染成总览图。
+生成 `ClawdPet\ClawdPet.exe`。运行 `ClawdPet.exe --shots <目录>` 可以把所有动作和 Agent 状态渲染成总览图（poses.png、agent.png）；`ClawdPet.exe --watch-test <会话.jsonl> <输出.txt>` 回放一份 Claude 会话记录，输出识别出的状态事件。
 
 **Codex**（需要 Python 3.12 x64）：
 
@@ -75,6 +93,9 @@ cd BlueCloud
 python -m pip install -r requirements.txt
 python blue_cloud.py          # 直接运行
 python test_core.py           # 测试
+python test_agent.py          # Agent 感应测试
+python agent_sheet.py a.png   # Agent 状态总览图
+python agent_watch.py         # 实时打印 Codex 状态
 python preview.py preview.png # 动作总览图
 Build.cmd                     # 测试 + 打包成 BlueCloud.exe
 ```

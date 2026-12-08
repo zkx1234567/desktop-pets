@@ -15,9 +15,14 @@ Start-Blue-Cloud.cmd 是同目录启动入口。
 - physics.py：重力、回弹、水平惯性与撞墙反弹。
 - actions.py：各动作的状态与时长。
 - lines.py：全部台词。
+- agent_lines.py：Agent / 电脑操作感应的台词（由 Antigravity 撰写，22 类）。
+- agent_watch.py：只读跟读 ~/.codex/sessions 下的 rollout 记录 + 进程快照，推断 Codex 的工作状态；也可单独运行：`python agent_watch.py` 实时打印，`python agent_watch.py 某个rollout.jsonl` 回放。
+- pet_agent.py：Agent 感应在桌宠上的表现（工作姿势、道具、状态标签、全屏隐藏、陪打字）。
+- agent_sheet.py：把所有 Agent 状态渲染成一张总览图。
 - settings.py：设置读写（%APPDATA%\BlueCloud\settings.json）。
 - preview.py：不开窗口，把所有动作渲染成一张总览图，用于检查动画。
 - test_core.py：物理、动作、弹簧、设置以及整套交互流程的模拟测试。
+- test_agent.py：工具分类、rollout 回放、在线/离线、各工作姿势、聊天/出错/打字/全屏/双宠联动的测试。
 - spritesheet.png / blue_cloud.ico：动画素材与图标。
 - BlueCloud.spec / Build.cmd / requirements.txt：构建配置与依赖。
 - 使用说明.txt：交互操作。
@@ -28,6 +33,8 @@ Start-Blue-Cloud.cmd 是同目录启动入口。
     python -m pip install -r requirements.txt
     python blue_cloud.py
     python test_core.py
+    python test_agent.py
+    python agent_sheet.py agent.png
     python preview.py preview.png
 
 双击 Build.cmd：安装依赖、跑测试、打包，并把新的 BlueCloud.exe 放回工程目录。构建需要网络下载依赖。
@@ -36,6 +43,13 @@ Build.cmd 会优先使用工程目录下的 .venv。
 ## 开机自启动
 如果之前配置过启动快捷方式，它仍指向旧位置的 BlueCloud.exe，本工程不会修改它。
 若要改用新版：按 Win+R，输入 shell:startup，把新 BlueCloud.exe 的快捷方式放进去，并移除旧快捷方式，避免重复启动。
+
+## Agent 感应（2026-12-08）
+- 状态来源：Codex 自己写的 rollout JSONL（task_started / reasoning / custom_tool_call 与 function_call / *_output / item_completed / task_complete / turn_aborted）。exec 工具里的 `tools.apply_patch`、`tools.exec_command`、`tools.web__run` 等决定道具；只读命令（Get-Content、rg、ls……）算“读代码”。
+- 只看今天和昨天目录里 20 分钟内改过的文件；新发现的文件静默回放最后 256 KB 以确定当前阶段；15 分钟没有新记录的会话不算活跃，30 分钟不增长就不再跟踪。
+- 每 3 秒做一次进程快照：没有 codex 进程就进入离线，清空会话，桌宠不再响应。
+- 打字检测：GetLastInputInfo 变化而鼠标没动记为一次按键，2 秒内 5 次算在打字；全屏用 SHQueryUserNotificationState。
+- ClawdPet 端是同一套状态机（AgentWatch.cs，读 ~/.claude/projects）。
 
 ## 本版改动
 动画
@@ -59,7 +73,7 @@ Build.cmd 会优先使用工程目录下的 .venv。
 
 和 Clawd 桌宠互动
 - 两个程序用同一条注册窗口消息 `DesktopPetLink.v1` 通信：wParam 低字节 1 = 位置广播（每 0.2 秒，
-  lParam 低 16 位是身体中心 x、高 16 位是脚底 y，物理像素；wParam 第二字节是标志位 1 睡着 / 2 忙 / 4 腾空），
+  lParam 低 16 位是身体中心 x、高 16 位是脚底 y，物理像素；wParam 第二字节是标志位 1 睡着 / 2 忙 / 4 腾空 / 8 自己的 AI 正在干活），
   2 = 事件（第二字节是事件号，第三字节是参数）。
 - 事件号：1 打招呼、2 聊天（参数是对话编号）、3 击掌、4 跳舞由 Codex 发起；5 被摸、6 睡着、7 摔了、
   8 开始专注、9 专注完成、10 被拎起两边都会发；12 是“来找你玩”的请求。
@@ -69,6 +83,7 @@ Build.cmd 会优先使用工程目录下的 .venv。
 - 第三批事件号：30 赛跑（参数 bit0 = Codex 赢，bit1 = 往右跑）、32 捉迷藏（Clawd 找到发 33，认输发 34；
   Codex 被用户点出来也发 34）、35 送礼物（Clawd 回礼发 36）、37 合唱、38 吓一跳、39 跟我做、
   41 “我在跳舞，一起来”（两边都会发）。
+- Agent 事件号：50 自己的 AI 完成一轮（参数是步数，最多 255）、51 自己的 AI 出错。对方标志位带 8 时不会发起游戏。
 - 聊天台词在 lines.py 的 TALKS 和 ClawdPet 的 Talks 里各存一半，改动时两边要按编号对齐。
 - 对方 1.5 秒没有广播就视为不在。
 

@@ -14,7 +14,7 @@ using System.Windows.Threading;
 
 namespace ClawdPet
 {
-    public enum Act { Idle, Look, Walk, Jump, Wave, Dance, Sleep, Think, Drag, Fall, Land, Happy }
+    public enum Act { Idle, Look, Walk, Jump, Wave, Dance, Sleep, Think, Drag, Fall, Land, Happy, Work, Talk, Oops }
 
     class Particle
     {
@@ -32,7 +32,7 @@ namespace ClawdPet
         }
     }
 
-    public class PetWindow : Window
+    public partial class PetWindow : Window
     {
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int X, Y; }
@@ -78,7 +78,7 @@ namespace ClawdPet
             return p;
         }
 
-        const double BottomPad = 8;
+        const double BottomPad = 26;
         const double HopMax = 46;
 
         readonly PetView view = new PetView();
@@ -151,6 +151,7 @@ namespace ClawdPet
             ResizeMode = ResizeMode.NoResize;
             LoadSettings();
             ApplySize();
+            InitAgent();
 
             view.Pet = this;
             view.SnapsToDevicePixels = true;
@@ -229,6 +230,10 @@ namespace ClawdPet
                     if (k == "scale" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d >= 3 && d <= 12) S = d;
                     else if (k == "roam") roamOn = v == "1";
                     else if (k == "water") waterOn = v == "1";
+                    else if (k == "agent") agentOn = v == "1";
+                    else if (k == "chip") chipOn = v == "1";
+                    else if (k == "senses") sensesOn = v == "1";
+                    else if (k == "fullhide") fullHide = v == "1";
                     else if (k == "x" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) savedX = d;
                 }
             }
@@ -245,6 +250,10 @@ namespace ClawdPet
                     "scale=" + S.ToString(c),
                     "roam=" + (roamOn ? "1" : "0"),
                     "water=" + (waterOn ? "1" : "0"),
+                    "agent=" + (agentOn ? "1" : "0"),
+                    "chip=" + (chipOn ? "1" : "0"),
+                    "senses=" + (sensesOn ? "1" : "0"),
+                    "fullhide=" + (fullHide ? "1" : "0"),
                     "x=" + Math.Round(px).ToString(c)
                 });
             }
@@ -300,7 +309,7 @@ namespace ClawdPet
             if (peer != IntPtr.Zero && now - peerTellT > 0.2)
             {
                 peerTellT = now;
-                int flags = (act == Act.Sleep ? 1 : 0) | (act == Act.Drag || pressed ? 2 : 0) | (act == Act.Fall || act == Act.Jump ? 4 : 0);
+                int flags = (act == Act.Sleep ? 1 : 0) | (act == Act.Drag || pressed ? 2 : 0) | (act == Act.Fall || act == Act.Jump ? 4 : 0) | (agentBusy ? 8 : 0);
                 int x = (int)Math.Round(px * dpi), y = (int)Math.Round(py * dpi);
                 long pos = (long)(uint)((x & 0xffff) | ((y & 0xffff) << 16));
                 PostMessage(peer, linkMsg, new IntPtr(1 | (flags << 8)), new IntPtr(pos));
@@ -312,6 +321,7 @@ namespace ClawdPet
                 later.RemoveAt(i);
                 if (Free) a();
             }
+            if (PeerHere) BuddyCheer();
             if (!PeerHere)
             {
                 seeking = false; chasing = false; meetT = 0;
@@ -380,6 +390,16 @@ namespace ClawdPet
         void OnPeerEvent(int kind, int arg)
         {
             if (!Free) return;
+            if (kind == 50 || kind == 51)
+            {
+                // Codex 那边的 AI 做完了 / 出错了
+                if (agentBusy || act == Act.Sleep || Now < reactCool) return;
+                reactCool = Now + 8;
+                if (kind == 50) { SetAct(Act.Wave); Say("Codex 那边做完啦，辛苦～", 2.6); }
+                else { SetAct(Act.Look); Say("Codex 别急，慢慢来", 2.6); }
+                return;
+            }
+            if (agentBusy && kind != 26 && kind != 27 && kind != 22 && kind != 23 && kind != 34) return;   // 在陪主人干活，不出去玩
             if (kind == 26)
             {
                 // Codex 从午睡里醒了：一起醒
@@ -666,6 +686,7 @@ namespace ClawdPet
 
         void Say(string text, double secs)
         {
+            if (hiddenFull) return;
             bubble = text;
             bubbleT = secs;
             bubbleDur = secs;
@@ -739,6 +760,7 @@ namespace ClawdPet
             }));
             cm.Items.Add(new Separator());
 
+            cm.Items.Add(AgentMenu());
             cm.Items.Add(Check("自由走动", roamOn, delegate { roamOn = !roamOn; SaveSettings(); }));
             MenuItem size = MI("大小", null);
             size.Items.Add(Check("小", S == 4, delegate { SetScale(4); }));
@@ -861,8 +883,18 @@ namespace ClawdPet
                 }
             }
 
+            AgentStep(dt);
+
             switch (act)
             {
+                case Act.Work:
+                    break;
+                case Act.Talk:
+                    if (actT > 2.6) SetAct(Act.Idle);
+                    break;
+                case Act.Oops:
+                    if (actT > 1.6) SetAct(Act.Idle);
+                    break;
                 case Act.Idle:
                     if (!pressed)
                     {
@@ -982,7 +1014,7 @@ namespace ClawdPet
             if (chatT <= 0)
             {
                 chatT = 180 + rnd.NextDouble() * 240;
-                if (bubble == null && (act == Act.Idle || act == Act.Walk || act == Act.Look))
+                if (bubble == null && !agentBusy && (act == Act.Idle || act == Act.Walk || act == Act.Look))
                     Say(ChatLines[rnd.Next(ChatLines.Length)], 4);
             }
 
@@ -1107,6 +1139,11 @@ namespace ClawdPet
                     la = ra = -1.5;
                     eye = 2;
                     break;
+                case Act.Work:
+                case Act.Talk:
+                case Act.Oops:
+                    AgentPose(ref bodyDx, ref bodyDy, ref la, ref ra, ref eyeDx, ref eyeDy, ref eye, lift);
+                    break;
             }
 
             // 影子
@@ -1152,6 +1189,8 @@ namespace ClawdPet
 
             // 思考时头顶的小火花
             double headTop = oy + bodyDy * S;
+            DrawAgentProps(dc, bodyDx, bodyDy, headTop);
+            DrawChip(dc);
             if (act == Act.Think)
             {
                 FormattedText sp = FT("✻", 3 * S + 4, BodyBr, SymFace);
@@ -1183,7 +1222,8 @@ namespace ClawdPet
                 double tw = Math.Min(200, ft.WidthIncludingTrailingWhitespace);
                 double bw = Math.Max(48, tw + 22), bh = ft.Height + 14;
                 double cx = W / 2;
-                double yb = headTop - 12 - (act == Act.Think ? 4.4 * S : 0);
+                bool above = act == Act.Think || (act == Act.Work && (workView == "think" || workView == "wait" || workView == "subagent" || (agentBusy && watcher.Active >= 2))) || act == Act.Oops;
+                double yb = headTop - 12 - (above ? 4.4 * S : 0);
                 double y0 = Math.Round(yb - bh);
                 if (y0 < 2) y0 = 2;
                 yb = y0 + bh;
@@ -1266,6 +1306,16 @@ namespace ClawdPet
                 catch { }
             };
 
+            if (args.Length >= 2 && args[0] == "--watch-test")
+            {
+                // 回放一个会话记录文件，把识别出的事件写到第三个参数指定的文件里
+                ClaudeWatcher cw = new ClaudeWatcher(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+                List<string> outLines = new List<string>();
+                foreach (AgentEvent e in cw.Replay(args[1], DateTime.UtcNow))
+                    outLines.Add(e.Kind + (e.Cat != null ? " cat=" + e.Cat : "") + (e.Tool != null ? " tool=" + e.Tool : "") + (e.Steps > 0 ? " steps=" + e.Steps : ""));
+                File.WriteAllLines(args.Length >= 3 ? args[2] : "watch-test.txt", outLines.ToArray());
+                return;
+            }
             if (args.Length >= 2 && args[0] == "--shots")
             {
                 RunShots(args[1]);
@@ -1280,6 +1330,7 @@ namespace ClawdPet
         {
             Directory.CreateDirectory(dir);
             new PetWindow().RenderSheet(Path.Combine(dir, "poses.png"));
+            new PetWindow().RenderAgentSheet(Path.Combine(dir, "agent.png"));
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

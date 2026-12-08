@@ -7,7 +7,7 @@ $src = Get-ChildItem (Join-Path $PSScriptRoot 'src') -Filter *.cs | ForEach-Obje
 
 & $csc /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu "/out:$out" `
     "/r:$fw\WPF\PresentationCore.dll" "/r:$fw\WPF\PresentationFramework.dll" "/r:$fw\WPF\WindowsBase.dll" `
-    /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+    /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll `
     $src
 if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 Write-Host "已生成 $out"

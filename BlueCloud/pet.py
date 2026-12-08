@@ -5,9 +5,11 @@ import random
 from PIL import Image
 
 import lines
+from agent_lines import LINES
 from actions import Actions, DURATIONS, LABELS
 from anim import Spring, approach, clamp, sample, smooth
 from effects import CONFETTI, Bubble, Particles, faded, shadow
+from pet_agent import AgentMixin
 from physics import fall, slide
 from sprites import Sprites
 
@@ -16,7 +18,7 @@ SIZE_NAMES = ("小", "中", "大")
 AWAY_SECONDS = 300
 
 
-class Pet:
+class Pet(AgentMixin):
     def __init__(self, atlas, dpi=1.0, config=None, area=(0, 0, 1920, 1040), now=0.0,
                  fast=False, rng=None):
         self.atlas, self.D, self.fast = atlas, dpi, fast
@@ -97,6 +99,7 @@ class Pet:
         self.hide_until = 0.0
         self.ghost = 0.0            # 0 solid .. 1 fully "hidden"
         self.buddy_since = now
+        self.agent_init(now)
         self.x = self.y = 0.0
         self.set_size(self.cfg["size"], initial=True)
         lo, hi, floor = self.bounds()
@@ -151,7 +154,7 @@ class Pet:
 
     # ------------------------------------------------------------------ speech & mood
     def say(self, text, now, important=False, life=None):
-        if self.fast or not (important or self.cfg["chat"]):
+        if self.fast or self.hidden_full or not (important or self.cfg["chat"]):
             return
         self.bubble = Bubble(text, self.D, now, life or 2.4 + .13 * len(text))
 
@@ -208,10 +211,11 @@ class Pet:
             self.outbox.append((kind, arg))
 
     def link_state(self):
-        """(center x, feet y, flags) broadcast to the buddy. Flags: 1 asleep, 2 busy, 4 airborne."""
+        """(center x, feet y, flags) broadcast to the buddy. Flags: 1 asleep, 2 busy, 4 airborne, 8 agent busy."""
         act = self.actions.name
         busy = self.dragging or self.focusing or act == "dizzy" or not self.cfg["social"]
-        flags = (1 if act == "sleep" else 0) | (2 if busy else 0) | (4 if self.airborne else 0)
+        flags = (1 if act == "sleep" else 0) | (2 if busy else 0) | (4 if self.airborne else 0) \
+            | (8 if self.agent_busy else 0)
         return round(self.x + self.W / 2), round(self.y + self.feet), flags
 
     def buddy_state(self, x, y, flags, now):
@@ -422,6 +426,17 @@ class Pet:
         if kind == 36:                                    # a present back
             self.later(now + .5, lambda t: (self.hearts(3), self.say("好开心！", t),
                                             self.available() and self.do("pet", t)))
+            return
+        if kind in (50, 51):                              # Clawd's own AI finished / hit an error
+            if self.agent_busy or self.actions.name == "sleep" or now < self.react_cool or not self.available():
+                return
+            self.react_cool = now + 8
+            if kind == 50:
+                self.do("wave", now)
+                self.say(f"{lines.BUDDY}那边做完啦，辛苦～", now)
+            else:
+                self.do("look", now)
+                self.say(f"{lines.BUDDY}别急，慢慢来", now)
             return
         if kind == 26:                                    # buddy woke from the shared nap
             if self.actions.name == "sleep" and self.nap_until is not None:
@@ -749,7 +764,8 @@ class Pet:
         act = self.actions.name
 
         if not self.fast:
-            self.ambient(now, dt, act, grounded, user_idle, clock)
+            self.agent_tick(now, dt, grounded)
+            self.ambient(now, dt, self.actions.name, grounded, user_idle, clock)
             act = self.actions.name
 
         # celebrate: a string of hops with confetti
@@ -935,8 +951,10 @@ class Pet:
             late = self.hour >= 23 or self.hour < 5
             self.say(self.rng.choice(lines.IDLE_NIGHT if late and self.rng.random() < .6 else lines.IDLE), now)
         buddy = self.buddy
+        if buddy and self.cfg["social"]:
+            self.buddy_cheer(now)
         if buddy and self.cfg["social"] and self.available() and act in (None, "fidget") \
-                and not buddy["flags"] & 6 and abs(buddy["y"] - (self.y + self.feet)) < 90 * self.D:
+                and not buddy["flags"] & 14 and abs(buddy["y"] - (self.y + self.feet)) < 90 * self.D:
             gap = self.gap()
             if self.seeking and gap <= self.reach(self.seek_kind) + 6:
                 self.meet(now, self.seek_kind or None)
@@ -946,13 +964,16 @@ class Pet:
                 self.play(now, 24 if self.rng.random() < .15 else 0)
                 return
         if user_idle is not None:
-            if user_idle > AWAY_SECONDS and calm and not self.focusing:
+            if user_idle > AWAY_SECONDS and calm and not self.focusing and not self.agent_busy:
                 self.actions.begin("sleep", now)
                 self.send(6)
                 self.auto_sleep = True
                 self.next_z = now + .8
+                if self.cfg["senses"] and self.rng.random() < .5:
+                    self.agent_line("user_idle_sleep", now)
             elif self.auto_sleep and act == "sleep" and user_idle < 1.5:
-                self.wake(now, self.rng.choice(lines.BACK))
+                self.wake(now, self.rng.choice(LINES["user_back"] if self.cfg["senses"] and self.rng.random() < .5
+                                               else lines.BACK))
                 self.do("wave", now)
             if self.cfg["remind"] and user_idle < 60:
                 self.active_seconds += dt
@@ -979,6 +1000,8 @@ class Pet:
             return "Codex 被拎起来啦"
         if self.airborne:
             return "Codex 正在落下"
+        if act in ("agent", "talk"):
+            return self.agent_status(now)
         if act == "work":
             left = self.focus_left(now)
             return f"专注中 · 剩余 {left // 60}:{left % 60:02d}"
@@ -1024,6 +1047,9 @@ class Pet:
             return f"air{index}", sp.jump[index], sp.jump[index], 0.0
         if self.jump_at is not None:
             return "crouch", sp.jump[0], sp.jump[0], 0.0
+        if act in ("agent", "talk"):
+            name, frames, phase, loop, crisp = self.agent_clip(sp, elapsed, now)
+            return play(name, frames, phase, loop, crisp)
         if act == "sleep" or act == "pet":
             return "eyes-closed", sp.idle[3], sp.idle[3], 0.0
         if act == "stretch":
@@ -1086,7 +1112,8 @@ class Pet:
         animated = (self.fade_from is not None or bool(self.particles.items)
                     or (self.bubble is not None and self.bubble.animating(now)))
         key = (id(a), id(b), blend_step, round(sx * 300), round(sy * 300), round(angle * 4),
-               round(height), id(self.bubble), placement, self.canvas_size, round(self.ghost * 24))
+               round(height), id(self.bubble), placement, self.canvas_size, round(self.ghost * 24),
+               self.agent_key(now))
         if not animated and key == self.last_key:
             return None
         # Fast motion gets every tick; gentle motion (breathing, bubbles) is fine at ~30 fps.
@@ -1128,6 +1155,7 @@ class Pet:
                                            round(anchor_y + height - shadow_h / 2)))
         canvas.alpha_composite(faded(posed.convert("RGBA"), 1 - .7 * self.ghost), (max(0, left), max(0, top)),
                                (max(0, -left), max(0, -top)))
+        self.draw_agent(canvas, now, anchor_x, anchor_y)
         self.particles.draw(canvas, origin_x, origin_y)
 
         self.bubble_rect = None
@@ -1140,4 +1168,4 @@ class Pet:
             x0, y0 = round(tip_canvas_x - tip_x), round(tip_canvas_y - image_h)
             canvas.alpha_composite(image, (max(0, x0), max(0, y0)), (max(0, -x0), max(0, -y0)))
             self.bubble_rect = (x0, y0, x0 + image.width, y0 + image.height - self.bubble.tail)
-        return canvas
+        return self.apply_fullscreen_fade(canvas)
