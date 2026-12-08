@@ -46,6 +46,8 @@ namespace ClawdPet
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         DateTime nextScan = DateTime.MinValue, nextAlive = DateTime.MinValue;
         bool firstScan = true;
+        List<AgentEvent> scanEvs = new List<AgentEvent>();   // 运行中新出现的会话：完整报告，不静默
+        static bool lastAlive;
 
         public bool Online;
         public string Phase = "idle";   // 汇总：idle thinking working waiting
@@ -75,9 +77,10 @@ namespace ClawdPet
                 Process[] ps = Process.GetProcessesByName("claude");
                 bool any = ps.Length > 0;
                 foreach (Process p in ps) p.Dispose();
+                lastAlive = any;
                 return any;
             }
-            catch { return false; }
+            catch { return lastAlive; }   // 查不到进程表时保持上一次的判断
         }
 
         public static string Category(string tool)
@@ -110,7 +113,7 @@ namespace ClawdPet
                 }
             }
             if (!Online) { Aggregate(now); return evs; }
-            if (now >= nextScan) { nextScan = now.AddSeconds(3); Scan(now); }
+            if (now >= nextScan) { nextScan = now.AddSeconds(3); Scan(now); evs.AddRange(scanEvs); scanEvs.Clear(); }
 
             List<string> drop = new List<string>();
             foreach (AgentSession s in sessions.Values)
@@ -196,6 +199,12 @@ namespace ClawdPet
             }
             catch { return; }
             sessions[path] = s;
+            if (!firstScan && s.Offset == 0)
+            {
+                // 刚开的新会话：从头读并照常发事件，短会话的完成也不会漏
+                Read(s, now, scanEvs, false);
+                return;
+            }
             // 静默回放末尾，弄清它现在处于哪一步（不冒气泡）
             Read(s, now, new List<AgentEvent>(), true);
             if (s.Offset > 0 && s.Partial.Length > 0 && s.LastRecord == DateTime.MinValue) s.Partial = new byte[0];
@@ -210,7 +219,7 @@ namespace ClawdPet
                 using (FileStream fs = new FileStream(s.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     long len = fs.Length;
-                    if (len < s.Offset) { s.Offset = 0; s.Partial = new byte[0]; }
+                    if (len < s.Offset) { s.Offset = 0; s.Partial = new byte[0]; Reset(s); }
                     if (len == s.Offset) return;
                     long start = s.Offset;
                     if (len - start > MaxRead) { start = len - TailReplay; s.Partial = new byte[0]; }

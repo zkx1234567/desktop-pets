@@ -16,19 +16,71 @@ from datetime import datetime, timedelta
 STALE = 15 * 60        # a session with no records for this long no longer counts as active
 FORGET = 30 * 60       # stop tracking a file that has not grown for this long
 RECENT = 20 * 60       # discover rollouts modified within this window
-TAIL = 256 * 1024      # replay this much of a newly found file silently
-QUIET_WAIT = 25.0      # a pending edit/other call this quiet probably waits for approval
+TAIL = 256 * 1024      # replay this much of a file that was already there when we started
+BACKSCAN = 4           # ... and step back up to this many more tails to find the turn start
+MAX_READ = 2 * 1024 * 1024    # bytes read from one file per poll (the rest waits for the next poll)
+MAX_LINE = 4 * 1024 * 1024    # a longer record is skipped (its head is still checked for call_id)
+BIG_LINE = 400_000            # records above this are only scanned for cheap facts
 LONG_TASK = 10 * 60
 
-READISH = re.compile(r"^\s*(Get-Content|gc|cat|type|rg|grep|Select-String|sls|findstr|ls|dir|Get-ChildItem|gci|"
-                     r"head|tail|sed -n|more|tree|Test-Path|Resolve-Path|Get-Item|wc|git (status|log|diff|show))\b",
-                     re.I)
+READISH = re.compile(r"^(Get-Content|gc|cat|type|rg|grep|Select-String|sls|findstr|ls|dir|Get-ChildItem|gci|"
+                     r"head|tail|sed -n|more|tree|Test-Path|Resolve-Path|Get-Item|Get-Location|pwd|wc|"
+                     r"git (status|log|diff|show|ls-files)|cd|Set-Location|Push-Location|Pop-Location|echo|"
+                     r"Write-Output|Write-Host|Get-Process|Get-Command|Get-Date|Get-FileHash)\b", re.I)
+FILTERS = re.compile(r"^(Select-String|sls|Select-Object|select|Sort-Object|sort|Where-Object|where|\?|"
+                     r"Measure-Object|measure|findstr|head|tail|wc|grep|rg|Format-\w+|ft|fl|Out-String|"
+                     r"ConvertFrom-Json|ConvertTo-Json|uniq|cut|ForEach-Object|%)", re.I)
+WRITES = re.compile(r">|\b(Set-Content|Add-Content|Out-File|Remove-Item|New-Item|Copy-Item|Move-Item|Rename-Item|"
+                    r"rm|del|mv|cp|mkdir|Invoke-WebRequest|curl|npm|pip|python|node|git (add|commit|push|checkout|reset))\b",
+                    re.I)
+
+
+SETUP = re.compile(r"^(\[Console\]::\w+|\$OutputEncoding|\$ErrorActionPreference)\s*=", re.I)
+CMD_PATTERNS = (re.compile(r'cmd\s*:\s*"((?:[^"\\]|\\.)*)"'),
+                re.compile(r"cmd\s*:\s*`((?:[^`\\]|\\.)*)`"),
+                re.compile(r"cmd\s*:\s*'((?:[^'\\]|\\.)*)'"),
+                re.compile(r'"(?:cmd|command)"\s*:\s*"((?:[^"\\]|\\.)*)"'))
+
+
+def commands(text):
+    """Shell command strings inside an exec tool's JavaScript (or a JSON argument blob)."""
+    found = []
+    for pattern in CMD_PATTERNS:
+        found += pattern.findall(text)
+    return found
+
+
+GLUE = re.compile(r"^(foreach\b|for\s*\(|if\s*\(|elseif\b|else\b|try\b|catch\b|finally\b|[{}()]|@\(|\d|"
+                  r"\$\w+(\+\+|--)|\$\w+\s+-(le|lt|ge|gt|eq|ne)\b|continue\b|break\b)", re.I)  # loop plumbing
+OUTPUT = re.compile(r"^(''|\"\"|\$[\w:.]+(\[[^\]]*\])*)(\s+-f\s+[\w$.,\[\]\-+ ()]*)?\s*\}*$")  # '{0}' -f $i / $f[$i]
+
+
+def readish(cmd):
+    """True only when every part of a (possibly compound) shell command just reads.
+    Errs toward False: anything that could write, delete, install or run code is "terminal"."""
+    cmd = cmd.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+    cmd = re.sub(r"'[^']*'|\"[^\"]*\"", "''", cmd)   # patterns like 'a|b' must not split the pipeline
+    parts = [p.strip() for p in re.split(r";|&&|\|\||\n", cmd) if p.strip()]
+    if not parts:
+        return False
+    for part in parts:
+        if WRITES.search(part):
+            return False
+        if SETUP.match(part) or GLUE.match(part) or OUTPUT.match(part):
+            continue
+        part = re.sub(r"^\$[\w:]+\s*=\s*", "", part)      # $f = Get-Content ...
+        if not part or GLUE.match(part) or OUTPUT.match(part):
+            continue
+        stages = [s.strip() for s in part.split("|")]
+        if not READISH.match(stages[0]) or not all(FILTERS.match(s) for s in stages[1:] if s):
+            return False
+    return True
 
 
 def category(name, text=""):
     """Map a Codex tool call to a coarse category."""
     name = (name or "").lower()
-    text = text or ""
+    text = text if isinstance(text, str) else ""
     if name in ("exec", "js", "exec_command", "shell", "local_shell", "container.exec"):
         if name == "js" and "cua" in text:
             return "web"
@@ -51,11 +103,8 @@ def category(name, text=""):
             elif "view_image" in t or "read_thread" in t or "list_threads" in t:
                 kinds.append("read")
             elif t in ("exec_command", "write_stdin"):
-                cmds = re.findall(r'cmd\s*:\s*"((?:[^"\\]|\\.)*)"', text) or re.findall(r'"cmd"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
-                if cmds and all(READISH.match(cmd) for cmd in cmds):
-                    kinds.append("read")
-                else:
-                    kinds.append("terminal")
+                cmds = commands(text)
+                kinds.append("read" if cmds and all(readish(cmd) for cmd in cmds) else "terminal")
             elif t.startswith("mcp__"):
                 kinds.append("other")
         for kind in ("ask", "edit", "subagent", "web", "terminal", "plan", "read", "other"):
@@ -83,6 +132,10 @@ TOOL_NAMES = {"edit": "apply_patch", "terminal": "shell", "read": "read", "web":
               "plan": "plan", "ask": "ask", "other": "tool"}
 
 
+def _str(value):
+    return value if isinstance(value, str) else None
+
+
 class Event:
     __slots__ = ("kind", "cat", "tool", "steps", "secs")
 
@@ -99,17 +152,19 @@ class Session:
         self.path = path
         self.offset = 0
         self.partial = b""
-        self.phase = "idle"        # idle / thinking / working
-        self.cat = None
-        self.tool = None
-        self.turn_start = now
-        self.tool_since = now
+        self.dropping = False      # inside an over-long record: discard bytes until its newline
+        self.child = False         # a sub-agent thread: its parent session already shows the work
+        self.reset(now)
         self.last_record = 0.0
         self.last_grow = now
+
+    def reset(self, now):
+        self.phase = "idle"        # idle / thinking / working
+        self.cat = self.tool = self.turn_id = None
+        self.turn_start = self.tool_since = now
         self.steps = 0
-        self.waiting = False
-        self.long_said = False
-        self.pending = set()
+        self.waiting = self.long_said = self.err_said = False
+        self.calls = {}            # call_id -> (cat, tool) still running
 
 
 # ---------------------------------------------------------------- process detection (Toolhelp)
@@ -121,17 +176,18 @@ class _ProcessEntry(c.Structure):
 
 
 def process_names():
+    """Lower-case exe names of running processes, or None when the snapshot fails."""
     try:
         k = c.windll.kernel32
     except AttributeError:
-        return set()
+        return None
     k.CreateToolhelp32Snapshot.restype = w.HANDLE
     k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
     k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
     k.CloseHandle.argtypes = [w.HANDLE]
     snap = k.CreateToolhelp32Snapshot(2, 0)
     if not snap or snap == w.HANDLE(-1).value:
-        return set()
+        return None
     names = set()
     entry = _ProcessEntry()
     entry.dwSize = c.sizeof(entry)
@@ -140,13 +196,14 @@ def process_names():
         names.add(entry.szExeFile.lower())
         ok = k.Process32NextW(snap, c.byref(entry))
     k.CloseHandle(snap)
-    return names
+    return names or None
 
 
 def codex_running():
+    """True/False, or None when we could not tell (keep the previous state then).
+    Only the main codex.exe counts (desktop app or CLI), not runner/sandbox/helper processes."""
     names = process_names()
-    return "codex.exe" in names or any(n.startswith("codex") and n.endswith(".exe") and "sandbox" not in n
-                                       and "computer-use" not in n for n in names)
+    return None if names is None else "codex.exe" in names
 
 
 def default_root():
@@ -164,7 +221,7 @@ class CodexWatcher:
         self.active = self.steps = 0
         self.turn_secs = 0.0
         self.next_alive = self.next_scan = 0.0
-        self.first = True
+        self.scanned = False       # after the first scan, new files are live sessions: report them in full
 
     # ---------------------------------------------------------- polling
     def poll(self, now=None):
@@ -172,13 +229,13 @@ class CodexWatcher:
         events = []
         if now >= self.next_alive:
             self.next_alive = now + 3
-            running = bool(self.alive())
-            if running != self.online:
-                self.online = running
+            running = self.alive()
+            if running is not None and bool(running) != self.online:
+                self.online = bool(running)
                 events.append(Event("online" if running else "offline"))
                 if not running:
                     self.sessions.clear()
-                    self.first = True
+                    self.scanned = False
         if not self.online:
             self.phase, self.active = "idle", 0
             return events
@@ -186,19 +243,18 @@ class CodexWatcher:
             self.next_scan = now + 3
             for path in self.discover(now):
                 if path not in self.sessions:
-                    self.track(path, now)
+                    self.track(path, now, events)
+            self.scanned = True
         for path, s in list(self.sessions.items()):
+            if s.child:
+                continue
             self.read(s, now, events)
             if now - s.last_grow > FORGET:
                 del self.sessions[path]
                 continue
-            if s.phase != "idle":
-                if s.pending and not s.waiting and now - s.tool_since > QUIET_WAIT and s.cat in ("edit", "other", "plan"):
-                    s.waiting = True
-                    events.append(Event("waiting", s.cat, s.tool, s.steps))
-                if not s.long_said and now - s.turn_start > LONG_TASK:
-                    s.long_said = True
-                    events.append(Event("long_task", s.cat, s.tool, s.steps, now - s.turn_start))
+            if s.phase != "idle" and not s.long_said and now - s.turn_start > LONG_TASK:
+                s.long_said = True
+                events.append(Event("long_task", s.cat, s.tool, s.steps, now - s.turn_start))
         self.aggregate(now)
         return events
 
@@ -222,150 +278,207 @@ class CodexWatcher:
                     pass
         return found
 
-    def track(self, path, now):
+    def track(self, path, now, events):
         s = Session(path, now)
         self.sessions[path] = s
         try:
             size = os.stat(path).st_size
+            with open(path, "rb") as f:
+                head = f.read(256 * 1024)
         except OSError:
             return s
-        s.offset = max(0, size - TAIL)
-        skip_first = s.offset > 0
-        sink = []
-        self.read(s, now, sink, silent=True, skip_first=skip_first)
+        meta = head.split(b"\n", 1)[0] if b"\n" in head else head
+        if re.search(rb'"thread_source"\s*:\s*"subagent"', meta) or re.search(rb'"source"\s*:\s*\{\s*"subagent"', meta):
+            s.child = True
+            return s
+        if self.scanned and size <= TAIL:
+            self.read(s, now, events)            # a session that just started: tell its whole story
+            return s
+        # already running when we looked: replay quietly to learn the current phase. When the tail
+        # starts in the middle of a turn, step further back until a turn boundary is found.
+        start = max(0, size - TAIL)
+        for _ in range(BACKSCAN):
+            if start == 0:
+                break
+            try:
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    chunk = f.read(size - start)
+            except OSError:
+                break
+            if b'"task_started"' in chunk or b'"task_complete"' in chunk or b'"turn_aborted"' in chunk:
+                break
+            start = max(0, start - TAIL)
+        s.offset = start
+        s.dropping = start > 0                    # the first line is cut: skip it
+        while s.offset < size:
+            before = s.offset
+            self.read(s, now, [], silent=True)
+            if s.offset == before:
+                break
         return s
 
-    def read(self, s, now, events, silent=False, skip_first=False):
+    def read(self, s, now, events, silent=False):
         try:
             size = os.stat(s.path).st_size
         except OSError:
             return
-        if size < s.offset:
-            s.offset, s.partial = 0, b""
+        if size < s.offset:                       # truncated or replaced: start over
+            s.offset, s.partial, s.dropping = 0, b"", False
+            s.reset(now)
         if size == s.offset:
             return
         try:
             with open(s.path, "rb") as f:
                 f.seek(s.offset)
-                data = f.read(size - s.offset)
+                data = f.read(min(size - s.offset, MAX_READ))
         except OSError:
             return
         s.offset += len(data)
         s.last_grow = now
+        if s.dropping:
+            cut = data.find(b"\n")
+            if cut < 0:
+                return
+            data, s.dropping = data[cut + 1:], False
         data = s.partial + data
         parts = data.split(b"\n")
         s.partial = parts.pop()
-        if skip_first and parts:
-            parts.pop(0)
+        if len(s.partial) > MAX_LINE:
+            self.big(s, s.partial[:4096], now)    # we will never parse it; act on what its head says
+            s.partial, s.dropping = b"", True
         for raw in parts:
-            if raw.strip():
+            if not raw.strip():
+                continue
+            try:
                 self.line(s, raw, now, events, silent)
+            except Exception:                     # one odd record must not lose the rest
+                continue
 
     # ---------------------------------------------------------- record interpretation
-    def line(self, s, raw, now, events, silent=False):
-        if len(raw) > 400_000:
-            # giant outputs: only the cheap facts matter
-            if b'"custom_tool_call_output"' in raw or b'"function_call_output"' in raw:
-                m = re.search(rb'"call_id"\s*:\s*"([^"]+)"', raw)
-                if m:
-                    s.pending.discard(m.group(1).decode("ascii", "replace"))
-                    if s.phase == "working" and not s.pending:
-                        s.phase = "thinking"
+    def big(self, s, raw, now):
+        """Huge records are tool outputs or images: only the call bookkeeping matters."""
+        s.last_record = now
+        if b'_call_output"' in raw:
+            m = re.search(rb'"call_id"\s*:\s*"([^"]+)"', raw)
+            self.finish_call(s, m.group(1).decode("ascii", "replace") if m else None, now)
+
+    def finish_call(self, s, call, now):
+        if call is not None:
+            s.calls.pop(call, None)
+        else:
+            s.calls.clear()
+        s.tool_since = now
+        s.waiting = False
+        if s.phase == "idle":
             return
-        try:
-            rec = json.loads(raw)
-        except ValueError:
+        if s.calls:                               # parallel calls: show the newest one still running
+            s.cat, s.tool = list(s.calls.values())[-1]
+            s.phase = "working"
+        else:
+            s.phase = "thinking"
+
+    def line(self, s, raw, now, events, silent=False):
+        if len(raw) > BIG_LINE:
+            self.big(s, raw[:4096], now)
+            return
+        rec = json.loads(raw)
+        if not isinstance(rec, dict):
             return
         s.last_record = now
         kind = rec.get("type")
-        p = rec.get("payload") or {}
+        p = rec.get("payload")
+        if not isinstance(p, dict):
+            return
         pt = p.get("type")
 
         def emit(ev):
             if not silent:
                 events.append(ev)
 
+        def secs():
+            ms = p.get("duration_ms")
+            return ms / 1000 if isinstance(ms, (int, float)) and ms >= 0 else now - s.turn_start
+
         if kind == "event_msg":
+            same_turn = not (_str(p.get("turn_id")) and s.turn_id and p.get("turn_id") != s.turn_id)
             if pt == "task_started":
-                s.phase, s.cat, s.tool, s.steps = "thinking", None, None, 0
-                s.turn_start = s.tool_since = now
-                s.pending.clear()
-                s.waiting = s.long_said = False
+                s.reset(now)
+                s.phase, s.turn_id = "thinking", _str(p.get("turn_id"))
                 emit(Event("thinking"))
-            elif pt == "task_complete" and s.phase != "idle":
-                emit(Event("chat_done" if s.steps == 0 else "agent_done", s.cat, s.tool, s.steps, now - s.turn_start))
-                self.end(s)
-            elif pt == "turn_aborted" and s.phase != "idle":
-                emit(Event("interrupted", s.cat, s.tool, s.steps))
-                self.end(s)
-            elif pt in ("error", "stream_error"):
-                emit(Event("error", s.cat, s.tool, s.steps))
-            elif pt == "item_completed":
-                item = p.get("item") or {}
+            elif pt == "task_complete" and s.phase != "idle" and same_turn:
+                emit(Event("chat_done" if s.steps == 0 else "agent_done", s.cat, s.tool, s.steps, secs()))
+                s.reset(now)
+            elif pt == "turn_aborted" and s.phase != "idle" and same_turn:
+                emit(Event("interrupted", s.cat, s.tool, s.steps, secs()))
+                s.reset(now)
+            elif pt == "error" and s.phase != "idle":
+                emit(Event("error", s.cat, s.tool, s.steps))        # stream_error is a retry: ignored
+            elif pt == "item_completed" and s.phase != "idle":
+                item = p.get("item")
+                if not isinstance(item, dict):
+                    return
                 it = item.get("type")
-                if it == "CommandExecution":
+                if it == "CommandExecution" and not s.err_said:
                     code = item.get("exit_code")
-                    cmd = " ".join(item.get("command") or []) if isinstance(item.get("command"), list) else str(item.get("command") or "")
-                    probe = re.search(r"\b(rg|grep|findstr|Select-String|Test-Path)\b", cmd)
-                    if isinstance(code, int) and code != 0 and not (code == 1 and probe):
+                    command = item.get("command")
+                    cmd = " ".join(str(x) for x in command) if isinstance(command, list) else str(command or "")
+                    probe = re.search(r"\b(rg|grep|findstr|Select-String|Test-Path|diff|fc)\b", cmd)
+                    if isinstance(code, int) and not isinstance(code, bool) and code != 0 and not (code == 1 and probe):
+                        s.err_said = True                           # one wobble per turn is plenty
                         emit(Event("error", "terminal", "shell", s.steps))
-                elif it == "FileChange" and str(item.get("status", "")).lower() in ("failed", "declined", "rejected"):
-                    emit(Event("denied" if "declin" in str(item.get("status")).lower() else "error", "edit", "apply_patch", s.steps))
-            elif pt in ("exec_approval_request", "apply_patch_approval_request", "request_user_input"):
-                if s.phase != "idle" and not s.waiting:
+                elif it == "FileChange":
+                    status = str(item.get("status", "")).lower()
+                    if "declin" in status or "reject" in status:
+                        emit(Event("denied", "edit", "apply_patch", s.steps))
+                    elif "fail" in status and not s.err_said:
+                        s.err_said = True
+                        emit(Event("error", "edit", "apply_patch", s.steps))
+            elif pt in ("exec_approval_request", "apply_patch_approval_request", "request_user_input",
+                        "elicitation_request") and s.phase != "idle":
+                if not s.waiting:
                     s.waiting = True
                     emit(Event("waiting", s.cat, s.tool, s.steps))
             return
         if kind != "response_item" or s.phase == "idle":
             return
         if pt == "reasoning":
-            if not s.pending:
+            if not s.calls:
                 s.phase = "thinking"
             return
         if pt in ("custom_tool_call", "function_call", "web_search_call", "local_shell_call"):
-            name = p.get("name") or ("web_search_call" if pt == "web_search_call" else "shell")
+            name = _str(p.get("name")) or ("web_search_call" if pt == "web_search_call" else "shell")
             text = p.get("input") if pt == "custom_tool_call" else p.get("arguments")
             if not isinstance(text, str):
-                text = json.dumps(text or p.get("action") or "", ensure_ascii=False)
+                text = json.dumps(text if text is not None else p.get("action") or "", ensure_ascii=False)
             cat = category(name, text)
-            call = p.get("call_id")
-            if call and pt != "web_search_call":
-                s.pending.add(call)
+            call = _str(p.get("call_id"))
             s.tool_since = now
-            s.waiting = False
-            if cat is None:                       # wait/sleep: still on the previous job
-                if s.cat is not None:
+            if cat is None:                       # wait/sleep/poll: still on the previous job
+                if s.calls:
                     s.phase = "working"
                 return
             s.steps += 1
-            s.phase = "working"
-            tool = TOOL_NAMES.get(cat, name)
-            if name not in ("exec", "js"):
-                tool = name.lstrip("_")
+            tool = TOOL_NAMES.get(cat, name) if name in ("exec", "js") else name.lstrip("_")
+            done_already = pt == "web_search_call" and str(p.get("status", "")).lower() == "completed"
             if s.steps == 1:
                 emit(Event("agent_start", cat, tool, s.steps))
             elif cat != s.cat:
                 emit(Event("tool", cat, tool, s.steps))
             s.cat, s.tool = cat, tool
-            if cat == "ask":
+            if not done_already:
+                s.calls[call or f"anon{s.steps}"] = (cat, tool)
+                s.phase = "working"
+            if cat == "ask" and not s.waiting:
                 s.waiting = True
                 emit(Event("waiting", cat, tool, s.steps))
             return
-        if pt in ("custom_tool_call_output", "function_call_output"):
-            s.pending.discard(p.get("call_id"))
-            s.tool_since = now
-            if s.waiting and s.cat == "ask":
-                s.waiting = False
-            if not s.pending:
-                s.phase = "thinking"
-            return
-
-    def end(self, s):
-        s.phase, s.waiting = "idle", False
-        s.pending.clear()
+        if pt in ("custom_tool_call_output", "function_call_output", "local_shell_call_output"):
+            self.finish_call(s, _str(p.get("call_id")), now)
 
     def aggregate(self, now):
-        live = [s for s in self.sessions.values() if s.phase != "idle" and now - s.last_record < STALE]
+        live = [s for s in self.sessions.values()
+                if not s.child and s.phase != "idle" and now - s.last_record < STALE]
         self.active = len(live)
         if not live:
             self.phase, self.cat, self.tool, self.steps, self.turn_secs = "idle", None, None, 0, 0.0
@@ -385,7 +498,10 @@ class CodexWatcher:
         with open(path, "rb") as f:
             for raw in f:
                 evs = []
-                self.line(s, raw.rstrip(b"\r\n"), now, evs)
+                try:
+                    self.line(s, raw.rstrip(b"\r\n"), now, evs)
+                except Exception:
+                    continue
                 out.extend(evs)
                 marker = f"~{'waiting' if s.waiting else s.phase}:{s.cat}"
                 if not out or str(out[-1]) != marker:

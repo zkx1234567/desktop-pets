@@ -264,12 +264,13 @@ class AgentMixin:
             if self.agent_free():
                 self.squash.kick(-2.0)
         elif kind == "chat_done":
-            if self.agent_free() or self.actions.name == "agent":
+            if (self.agent_free() or self.actions.name == "agent") and self.agent["phase"] != "waiting":
                 self.actions.begin("talk", now)
                 self.walking = False
             self.agent_line("chat_done", now)
         elif kind == "agent_done":
-            if self.agent_free() or self.actions.name == "agent":
+            # another session still waits for the user: keep the "?" pose, celebrate with sparkles only
+            if (self.agent_free() or self.actions.name == "agent") and self.agent["phase"] != "waiting":
                 self.actions.cancel()
                 self.do("celebrate", now)
             self.particles.emit("check", self.x + self.W / 2, self.y + self.H * .1, vy=-40 * self.S, life=1.4,
@@ -306,6 +307,8 @@ class AgentMixin:
         self.full_alpha = approach(self.full_alpha, 0.0 if full else 1.0, dt * 3)
 
         act = self.actions.name
+        if self.typing_along and act != "agent":
+            self.typing_along = False             # something else took over (a pat, a game, a nap)
         if self.agent_busy:
             if self.typing_along:
                 self.typing_along = False

@@ -214,9 +214,145 @@ pal.react_cool = 0
 pal.buddy_event(50, 4, now2)
 assert pal.actions.name == "wave"
 
+# --- fixes from Codex's review ---------------------------------------------------
+from agent_watch import readish, Session
+
+# 5. compound commands only count as reading when every part reads
+assert readish("Get-Content a.txt; rg foo | Select-Object -First 3")
+assert not readish("Get-Content a.txt; Set-Content b.txt x")
+assert not readish("cat a > b") and not readish("ls && python build.py")
+assert category("exec", 'await tools.exec_command({cmd:"Get-Content a; Set-Content b 1"})') == "terminal"
+# Codex usually passes commands as JS template literals
+assert category("exec", "await tools.exec_command({cmd:`$f = Get-Content -LiteralPath .\\\\pet.py\nrg -n foo`})") == "read"
+assert category("exec", "await tools.exec_command({cmd:`[Console]::OutputEncoding = 1\nGet-ChildItem -File`})") == "read"
+assert category("exec", "await tools.exec_command({cmd:`& .\\\\.venv\\\\Scripts\\\\python.exe -c 1`})") == "terminal"
+
+
+def feed(records, watcher=None, session=None):
+    w_ = watcher or CodexWatcher(folder, alive=lambda: True)
+    s_ = session or Session("x", 0.0)
+    out = []
+    for r in records:
+        evs = []
+        try:
+            w_.line(s_, r.encode() if isinstance(r, str) else r, 5.0, evs)
+        except Exception:
+            pass
+        out += [str(e) for e in evs]
+    return out, s_
+
+
+def start(tid="t1"):
+    return rec("event_msg", {"type": "task_started", "turn_id": tid})
+
+
+def call(cid, text):
+    return rec("response_item", {"type": "custom_tool_call", "name": "exec", "call_id": cid, "input": text})
+
+
+def output(cid):
+    return rec("response_item", {"type": "custom_tool_call_output", "call_id": cid, "output": []})
+
+
+# 2. a completion for another turn is ignored; duration_ms is used for the time
+out, s = feed([start("t1"), call("a", "tools.apply_patch(1)"),
+               rec("event_msg", {"type": "task_complete", "turn_id": "zzz"})])
+assert s.phase != "idle" and not any(e.startswith("agent_done") for e in out)
+w2 = CodexWatcher(folder, alive=lambda: True)
+evs = []
+w2.line(s, rec("event_msg", {"type": "task_complete", "turn_id": "t1", "duration_ms": 269555}).encode(), 5.0, evs)
+assert evs[0].kind == "agent_done" and abs(evs[0].secs - 269.555) < 1e-6
+
+# 3. an approval request is cleared once the tool output arrives
+out, s = feed([start(), call("a", "tools.apply_patch(1)"),
+               rec("event_msg", {"type": "apply_patch_approval_request", "call_id": "a"})])
+assert s.waiting and out[-1].startswith("waiting")
+feed([output("a")], session=s)
+assert not s.waiting and s.phase == "thinking"
+
+# 4. parallel calls: when the newer one ends first, the older one is shown again
+out, s = feed([start(), call("a", 'tools.exec_command({cmd:"npm test"})'), call("b", "tools.apply_patch(1)"), output("b")])
+assert s.phase == "working" and s.cat == "terminal"
+feed([output("a")], session=s)
+assert s.phase == "thinking"
+out, s = feed([start(), rec("response_item", {"type": "web_search_call", "status": "completed", "action": {}})])
+assert s.phase == "thinking" and s.steps == 1 and out[-1].startswith("agent_start cat=web")
+
+# 6. many failing commands in one turn wobble once
+fail = rec("event_msg", {"type": "item_completed", "item": {"type": "CommandExecution", "command": ["x"], "exit_code": 3}})
+out, s = feed([start(), call("a", 'tools.exec_command({cmd:"x"})'), fail, fail, fail])
+assert sum(e.startswith("error") for e in out) == 1
+
+# 10. odd but valid JSON never breaks the stream
+out, s = feed([start(), "[]", '"str"', rec("response_item", "oops"),
+               json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec",
+                                                                  "call_id": ["x"], "input": 5}}),
+               rec("event_msg", {"type": "item_completed", "item": {"type": "CommandExecution", "command": [1, 2],
+                                                                     "exit_code": 0}}),
+               "{broken", call("c", "tools.apply_patch(2)")])
+assert s.cat == "edit" and s.phase == "working"
+
+# 7 + 1 + 8 in live polling: sub-agent threads are folded away, a session that starts and ends
+# between two scans is still reported, and an unreadable process table keeps the last state
+alive2 = [True]
+clock2 = [5000.0]
+root2 = tempfile.mkdtemp()
+d2 = os.path.join(root2, f"{day:%Y}", f"{day:%m}", f"{day:%d}")
+os.makedirs(d2)
+w3 = CodexWatcher(root2, alive=lambda: alive2[0], clock=lambda: clock2[0])
+assert [str(e) for e in w3.poll()] == ["online"]
+child = os.path.join(d2, "rollout-child.jsonl")
+Path(child).write_text(rec("session_meta", {"id": "c", "thread_source": "subagent"}) + "\n" + start() + "\n"
+                       + call("a", "tools.apply_patch(1)") + "\n", encoding="utf-8")
+quick = os.path.join(d2, "rollout-quick.jsonl")
+Path(quick).write_text("\n".join([lines[0], start("q"), call("a", 'tools.exec_command({cmd:"rg x"})'), output("a"),
+                                  rec("event_msg", {"type": "task_complete", "turn_id": "q", "duration_ms": 4000})]) + "\n",
+                       encoding="utf-8")
+for f_ in (child, quick):
+    os.utime(f_, (clock2[0], clock2[0]))
+clock2[0] += 3.5
+got = [str(e) for e in w3.poll()]
+assert any(e.startswith("agent_done") for e in got) and w3.active == 0, got
+alive2[0] = None
+clock2[0] += 3.5
+assert w3.poll() == [] and w3.online
+
+# 9. an over-long record is skipped without losing the records after it
+w4 = CodexWatcher(root2, alive=lambda: True)
+s4 = Session(os.path.join(root2, "big.jsonl"), 0.0)
+huge = rec("response_item", {"type": "custom_tool_call_output", "call_id": "a", "output": "x" * (5 * 1024 * 1024)})
+Path(s4.path).write_text("\n".join([start(), call("a", "tools.apply_patch(1)"), huge,
+                                    call("b", 'tools.exec_command({cmd:"npm test"})')]) + "\n", encoding="utf-8")
+for _ in range(6):
+    w4.read(s4, 1.0, [])
+assert s4.cat == "terminal" and list(s4.calls) == ["b"], (s4.cat, s4.calls)
+
+# 11. while another session waits for the user, a finished one does not steal the pose
+pet.agent_feed([Ev("thinking")], info("thinking", None, None), now)
+now = run(pet, now, .2)
+pet.agent_feed([Ev("agent_done", "edit", steps=2, secs=5)], info("waiting", "ask", "ask"), now)
+now = run(pet, now, .2)
+assert pet.actions.name == "agent" and pet.view_now() == "wait"
+pet.agent_feed([], info("idle", None, None), now)
+now = run(pet, now, 4)
+
+# 12. typing company resumes after being interrupted by a pat
+pet.actions.cancel()
+pet.walking, pet.speed = False, 0.0
+now = run(pet, now, .3, each=typing)
+assert pet.typing_along
+pet.actions.begin("pet", now)
+now = run(pet, now, .1, each=typing)
+assert not pet.typing_along
+now = run(pet, now, 2.5, each=typing)
+assert pet.typing_along and pet.actions.name == "agent"
+pet.senses = None
+now = run(pet, now, 3)
+
 # sheet renders every view
 import agent_sheet
 for view in agent_sheet.VIEWS:
     assert agent_sheet.frame(atlas, view).size
 
-print("PASS: agent categories, watcher replay/poll/offline, work poses, chat talk, error, typing, fullscreen, buddy")
+print("PASS: agent categories, watcher replay/poll/offline, work poses, chat talk, error, typing, fullscreen, buddy, "
+      "review fixes (compound commands, turn ids, approvals, parallel calls, sub-agents, odd records, huge lines)")

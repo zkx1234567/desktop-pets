@@ -181,11 +181,11 @@ namespace ClawdPet
                     SayKey("waiting", 4);
                     break;
                 case "chat_done":
-                    if (Free) SetAct(Act.Talk);
+                    if (Free && watcher.Phase != "waiting") SetAct(Act.Talk);   // 别的会话在等你确认时保持问号
                     SayKey("chat_done", 3);
                     break;
                 case "agent_done":
-                    if (Free) SetAct(Act.Happy);
+                    if (Free && watcher.Phase != "waiting") SetAct(Act.Happy);
                     Spawn("✔", W / 2, H - BottomPad - 12 * S, 0, -38, 1.4, 3.2 * S + 6, GreenBr);
                     for (int i = 0; i < 4; i++)
                         Spawn("✦", W / 2 + (rnd.NextDouble() - 0.5) * 12 * S, H - BottomPad - 9 * S, (rnd.NextDouble() - 0.5) * 90, -50 - rnd.NextDouble() * 40, 0.9, 2.2 * S + 4, StarBr);
